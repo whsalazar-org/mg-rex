@@ -1,4 +1,4 @@
-# MG-FAST
+# MG-REX
 
 ## Pre-TCM impact analysis
 
