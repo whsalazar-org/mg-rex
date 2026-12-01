@@ -1,0 +1,80 @@
+name: TCM review
+
+on:
+  pull_request_target:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number in this repository
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  copilot-requests: write
+
+jobs:
+  preliminary-review:
+    if: >-
+      (github.event_name == 'pull_request_target' && github.event.label.name == 'tcm-review') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out trusted default-branch workflow files
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Collect PR evidence without executing PR code
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "PR number must be a positive integer" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/tcm-output" "$RUNNER_TEMP/tcm-work"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$RUNNER_TEMP/tcm-before.json"
+          gh api -H 'Accept: application/vnd.github.v3.diff' \
+            "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$RUNNER_TEMP/tcm.diff"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$RUNNER_TEMP/tcm-after.json"
+          python3 .github/scripts/tcm_prepare.py \
+            "$RUNNER_TEMP/tcm-before.json" "$RUNNER_TEMP/tcm-after.json" \
+            "$RUNNER_TEMP/tcm.diff" .github/tcm/workflow-prompt.md \
+            "$RUNNER_TEMP/tcm-output/evidence-metadata.json" "$RUNNER_TEMP/tcm-prompt.txt"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Install Copilot CLI
+        run: npm install --global @github/copilot
+
+      - name: Draft preliminary review
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COPILOT_HOME: ${{ runner.temp }}/tcm-copilot-home
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/tcm-work"
+          printf '%s\n\n' \
+            '> Preliminary PR-only draft. Cross-repository, configuration outside the diff, runtime evidence and tests have not been checked. Engineer review is required.' \
+            > "$RUNNER_TEMP/tcm-output/tcm-risk-summary.md"
+          copilot -p "$(cat "$RUNNER_TEMP/tcm-prompt.txt")" -s \
+            --no-ask-user --available-tools=view \
+            >> "$RUNNER_TEMP/tcm-output/tcm-risk-summary.md"
+
+      - name: Upload preliminary draft
+        uses: actions/upload-artifact@v4
+        with:
+          name: tcm-review-${{ github.event.pull_request.number || inputs.pr_number }}
+          path: ${{ runner.temp }}/tcm-output/
+          retention-days: 7
+          if-no-files-found: error
